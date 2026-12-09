@@ -1,0 +1,16 @@
+{
+  "users": [
+    {
+      "id": "usr_561972f8f5b52352eb54",
+      "name": "Rinku kumar",
+      "email": "kantasuman688@gmail.com",
+      "passwordHash": "2Oq4tmRzc2f3lmygqeIuH2aN-ss5hixyHfBvXMRI92Iq86aZ0kThZf3953wORk8n1vO0lvVDGhHugG9Uxh1nmw",
+      "passwordSalt": "Us_FFlNMBU4zGW3fAX-l7w",
+      "createdAt": "2026-12-09T04:07:55.044Z"
+    }
+  ],
+  "products": [],
+  "events": [],
+  "documents": [],
+  "shares": []
+}

@@ -1,0 +1,14 @@
+{
+  "name": "relife-digital-product-passport",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Local full-stack prototype for ReLife Digital Product Passport and Repairability Platform.",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
