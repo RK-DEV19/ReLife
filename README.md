@@ -24,13 +24,25 @@ ReLife is a responsive full-stack local prototype for keeping private, source-aw
 - JSON persistence at `data/relife-data.json` and private document bytes under `data/uploads/`.
 - Vanilla HTML, CSS, and browser JavaScript for a dependency-free front end.
 
-The QR image is rendered by the public `api.qrserver.com` endpoint from the already-public share URL; the textual share link remains available if that image service is offline. ReLife does not send documents, product identifiers, account data, or private product details to that QR renderer.
+The QR image is rendered by the public `api.qrserver.com` endpoint from the already-public share URL; the textual share link remains available if that image service is offline. ReLife does not send documents, product identifiers, or account data to that QR renderer. It does send the share URL, including its secret token, so generate the QR image yourself before any public deployment. Because the server listens only on `127.0.0.1`, share links and QR codes open only on this computer.
+
+## Folder layout
+
+`server.js`, `package.json` and `start-relife.cmd` sit in the project root; `index.html`, `app.js` and `styles.css` go in `public/`; `data/` is created on first run. Do not commit or share `data/`: it holds email addresses, password hashes, and private documents.
 
 ## Run locally
 
-1. Open a terminal in this folder.
-2. Run `npm start`.
+1. Double-click `start-relife.cmd` in this folder. It uses the bundled Node runtime when available, so it does not require `npm`.
+2. Keep the command window open while using the app.
 3. Visit `http://127.0.0.1:4173`.
+
+Alternatively, from PowerShell in this folder, run:
+
+```powershell
+& "$env:USERPROFILE\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe" .\server.js
+```
+
+If neither command finds Node, install Node.js 20 or newer, close and reopen PowerShell, then use `npm start` or `node .\server.js`.
 
 For development with automatic restart, use `npm run dev` with Node 20 or newer.
 
@@ -42,7 +54,7 @@ The intended end-to-end flow is:
 2. Create a product passport with the required name, brand, and category fields.
 3. Add a lifecycle event and confirm it appears in the dashboard and timeline.
 4. Upload an allowed document smaller than 2 MB, download it, then remove it.
-5. Add repairability data first without a source (the server must reject it), then add it with a source reference.
+5. Set Availability to **Available with a source** but leave Source reference empty (the server must reject it), then add a source reference.
 6. Generate a time-bound share link, open it in a separate browser tab, and confirm private identifiers and documents are absent.
 7. Revoke the link and confirm its shared route returns an unavailable state.
 
