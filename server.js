@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import { promises as fs } from "node:fs";
-import { createReadStream } from "node:fs";
+import { pipeline } from "node:stream/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -31,8 +31,11 @@ async function ensureStore() {
     await fs.writeFile(
       databaseFile,
       JSON.stringify({ users: [], products: [], events: [], documents: [], shares: [] }, null, 2),
-      "utf8"
-    );
+      // "wx" never overwrites, so a failed access check can't replace real data with an empty store.
+      { encoding: "utf8", flag: "wx" }
+    ).catch((error) => {
+      if (error.code !== "EEXIST") throw error;
+    });
   }
 }
 
@@ -41,13 +44,24 @@ async function readDatabase() {
   return JSON.parse(await fs.readFile(databaseFile, "utf8"));
 }
 
-async function updateDatabase(mutator) {
-  const database = await readDatabase();
-  const result = await mutator(database);
-  const temp = `${databaseFile}.${crypto.randomUUID()}.tmp`;
-  await fs.writeFile(temp, JSON.stringify(database, null, 2), "utf8");
-  await fs.rename(temp, databaseFile);
-  return result;
+// Writes run one at a time; otherwise concurrent requests overwrite each other's changes.
+let writeQueue = Promise.resolve();
+
+function updateDatabase(mutator) {
+  const run = writeQueue.then(async () => {
+    const database = await readDatabase();
+    const result = await mutator(database);
+    const temp = `${databaseFile}.${crypto.randomUUID()}.tmp`;
+    try {
+      await fs.writeFile(temp, JSON.stringify(database, null, 2), "utf8");
+      await fs.rename(temp, databaseFile);
+    } finally {
+      await fs.rm(temp, { force: true });
+    }
+    return result;
+  });
+  writeQueue = run.catch(() => {});
+  return run;
 }
 
 function now() {
@@ -63,6 +77,24 @@ function safeText(value, max = 250) {
   return value.trim().slice(0, max);
 }
 
+function isCalendarDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().startsWith(value);
+}
+
+function newestFirst(a, b) {
+  return b.eventDate.localeCompare(a.eventDate) || b.createdAt.localeCompare(a.createdAt);
+}
+
+function safeFilename(value, max = 180) {
+  const cleaned = safeText(value, 1000).replace(/[^\p{L}\p{M}\p{N}._ ()-]/gu, "_");
+  const characters = Array.from(cleaned);
+  if (characters.length <= max) return cleaned;
+  const extension = path.extname(cleaned).slice(0, 12);
+  return characters.slice(0, max - extension.length).join("") + extension;
+}
+
 function email(value) {
   const candidate = safeText(value, 254).toLowerCase();
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidate) ? candidate : "";
@@ -76,7 +108,11 @@ function parseCookies(request) {
     if (equals === -1) continue;
     const key = pair.slice(0, equals).trim();
     const value = pair.slice(equals + 1).trim();
-    result[key] = decodeURIComponent(value);
+    try {
+      result[key] = decodeURIComponent(value);
+    } catch {
+      // Cookies are shared by every app on 127.0.0.1, so skip any that are badly encoded.
+    }
   }
   return result;
 }
@@ -102,20 +138,25 @@ function text(response, status, body) {
 function parseJson(request, limit = 4 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let received = 0;
-    const chunks = [];
+    let chunks = [];
+    const tooLarge = () => Object.assign(new Error("Request body is too large."), { status: 413 });
     request.on("data", (chunk) => {
       received += chunk.length;
-      if (received > limit) {
-        reject(Object.assign(new Error("Request body is too large."), { status: 413 }));
+      if (received <= limit) return void chunks.push(chunk);
+      // Keep draining so the client can receive the 413; cut off only absurdly large bodies.
+      chunks = [];
+      if (received > limit * 8) {
+        reject(tooLarge());
         request.destroy();
-        return;
       }
-      chunks.push(chunk);
     });
     request.on("end", () => {
+      if (received > limit) return reject(tooLarge());
       try {
         const raw = Buffer.concat(chunks).toString("utf8");
-        resolve(raw ? JSON.parse(raw) : {});
+        const body = raw ? JSON.parse(raw) : {};
+        if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("Not an object");
+        resolve(body);
       } catch {
         reject(Object.assign(new Error("Invalid JSON request."), { status: 400 }));
       }
@@ -131,6 +172,7 @@ async function hashPassword(password) {
 }
 
 async function passwordMatches(password, user) {
+  if (typeof password !== "string") return false;
   const derived = await scrypt(password, user.passwordSalt, 64);
   const saved = Buffer.from(user.passwordHash, "base64url");
   return saved.length === derived.length && crypto.timingSafeEqual(saved, derived);
@@ -180,18 +222,18 @@ function productForOwner(database, productId, userId) {
 }
 
 function warrantyStatus(date) {
-  if (!date) return "Not recorded";
-  const end = new Date(`${date}T23:59:59`).getTime();
-  const difference = end - Date.now();
-  if (difference < 0) return "Expired";
-  if (difference <= 1000 * 60 * 60 * 24 * 30) return "Ending soon";
-  return "Active";
+  if (!date || !isCalendarDate(date)) return "Not recorded";
+  const today = new Date();
+  // Compare whole calendar days so the answer doesn't change with the time of day.
+  const days = (Date.parse(`${date}T00:00:00Z`) - Date.UTC(today.getFullYear(), today.getMonth(), today.getDate())) / 86400000;
+  if (days < 0) return "Expired";
+  return days <= 30 ? "Ending soon" : "Active";
 }
 
 function productPayload(database, product, includePrivate = true) {
   const events = database.events
     .filter((event) => event.productId === product.id)
-    .sort((a, b) => new Date(b.eventDate) - new Date(a.eventDate));
+    .sort(newestFirst);
   const documents = includePrivate
     ? database.documents.filter((document) => document.productId === product.id).sort((a, b) => b.createdAt.localeCompare(a.createdAt))
     : [];
@@ -209,11 +251,14 @@ function validateProduct(input) {
   const category = safeText(input.category, 60);
   const model = safeText(input.model, 100);
   const serialNumber = safeText(input.serialNumber, 100);
-  const purchaseDate = safeText(input.purchaseDate, 10);
-  const warrantyExpiry = safeText(input.warrantyExpiry, 10);
+  const purchaseDate = safeText(input.purchaseDate, 32);
+  const warrantyExpiry = safeText(input.warrantyExpiry, 32);
   const notes = safeText(input.notes, 1000);
   if (!productName || !brand || !category) {
     return { error: "Product name, brand, and category are required." };
+  }
+  if ([purchaseDate, warrantyExpiry].some((date) => date && !isCalendarDate(date))) {
+    return { error: "Enter real calendar dates in YYYY-MM-DD form." };
   }
   return { value: { productName, brand, category, model, serialNumber, purchaseDate, warrantyExpiry, notes } };
 }
@@ -228,6 +273,10 @@ function cleanRepairability(input, existing = {}) {
   if (status === "available" && !sourceReference) {
     return { error: "A source reference is required before repairability information can be marked available." };
   }
+  const sourceUrl = safeText(input.sourceUrl, 500);
+  if (sourceUrl && !/^https?:\/\/\S+$/i.test(sourceUrl)) {
+    return { error: "The source URL must start with http:// or https://." };
+  }
   return {
     value: {
       status,
@@ -235,7 +284,7 @@ function cleanRepairability(input, existing = {}) {
       toolsRequired: safeText(input.toolsRequired, 800),
       guidance: safeText(input.guidance, 1600),
       sourceReference,
-      sourceUrl: safeText(input.sourceUrl, 500),
+      sourceUrl,
       updatedAt: now()
     }
   };
@@ -244,6 +293,7 @@ function cleanRepairability(input, existing = {}) {
 function responseError(response, error) {
   const status = error.status || 500;
   if (status >= 500) console.error(error);
+  if (response.headersSent) return response.destroy();
   return json(response, status, { error: status >= 500 ? "An unexpected server error occurred." : error.message });
 }
 
@@ -293,13 +343,13 @@ route("POST", "/api/auth/register", async (request, response) => {
   if (name.length < 2) return json(response, 400, { error: "Enter a name with at least 2 characters." });
   if (!address) return json(response, 400, { error: "Enter a valid email address." });
   if (password.length < 10) return json(response, 400, { error: "Use a password with at least 10 characters." });
-  const user = await updateDatabase(async (database) => {
+  const hashed = await hashPassword(password);
+  const user = await updateDatabase((database) => {
     if (database.users.some((entry) => entry.email === address)) {
       const error = new Error("An account already exists for that email address.");
       error.status = 409;
       throw error;
     }
-    const hashed = await hashPassword(password);
     const entry = { id: id("usr"), name, email: address, passwordHash: hashed.hash, passwordSalt: hashed.salt, createdAt: now() };
     database.users.push(entry);
     return entry;
@@ -329,8 +379,8 @@ route("POST", "/api/auth/logout", async (request, response) => {
 
 route("DELETE", "/api/me", requireUser(async (request, response, _url, user) => {
   const body = await parseJson(request);
-  if (!(await passwordMatches(body.password || "", user))) {
-    return json(response, 401, { error: "Confirm your password before deleting your local account." });
+  if (!(await passwordMatches(body.password, user))) {
+    return json(response, 403, { error: "Confirm your password before deleting your local account." });
   }
   const removed = await updateDatabase((database) => {
     const productIds = database.products.filter((product) => product.userId === user.id).map((product) => product.id);
@@ -350,9 +400,9 @@ route("DELETE", "/api/me", requireUser(async (request, response, _url, user) => 
 
 route("GET", "/api/dashboard", requireUser(async (_request, response, _url, user) => {
   const database = await readDatabase();
-  const products = database.products.filter((product) => product.userId === user.id);
+  const products = database.products.filter((product) => product.userId === user.id).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const productIds = new Set(products.map((product) => product.id));
-  const events = database.events.filter((event) => productIds.has(event.productId)).sort((a, b) => new Date(b.eventDate) - new Date(a.eventDate));
+  const events = database.events.filter((event) => productIds.has(event.productId)).sort(newestFirst);
   const endingSoon = products.filter((product) => warrantyStatus(product.warrantyExpiry) === "Ending soon");
   json(response, 200, {
     products: products.map((product) => productPayload(database, product, false)),
@@ -401,8 +451,6 @@ route("GET", "/api/products/:id", requireUser(async (_request, response, url, us
 
 route("PATCH", "/api/products/:id", requireUser(async (request, response, url, user) => {
   const body = await parseJson(request);
-  const checked = validateProduct(body);
-  if (checked.error) return json(response, 400, { error: checked.error });
   const product = await updateDatabase((database) => {
     const existing = productForOwner(database, url.params.id, user.id);
     if (!existing) {
@@ -410,8 +458,14 @@ route("PATCH", "/api/products/:id", requireUser(async (request, response, url, u
       error.status = 404;
       throw error;
     }
-    Object.assign(existing, checked.value, { updatedAt: now() });
-    for (const field of Object.keys(checked.value)) existing.fieldSources[field] = sourceRecord("User provided", existing.updatedAt);
+    // Merge first so a partial update doesn't blank the fields it leaves out.
+    const checked = validateProduct({ ...existing, ...body });
+    if (checked.error) throw Object.assign(new Error(checked.error), { status: 400 });
+    // Only fields that really changed get a new provenance timestamp.
+    const changed = Object.keys(checked.value).filter((field) => checked.value[field] !== existing[field]);
+    Object.assign(existing, checked.value);
+    if (changed.length) existing.updatedAt = now();
+    for (const field of changed) existing.fieldSources[field] = sourceRecord("User provided", existing.updatedAt);
     return existing;
   });
   const database = await readDatabase();
@@ -440,11 +494,15 @@ route("DELETE", "/api/products/:id", requireUser(async (_request, response, url,
 route("POST", "/api/products/:id/events", requireUser(async (request, response, url, user) => {
   const body = await parseJson(request);
   const eventType = safeText(body.eventType, 60);
-  const eventDate = safeText(body.eventDate, 10);
+  const eventDate = safeText(body.eventDate, 32);
   const description = safeText(body.description, 1400);
   const provider = safeText(body.provider, 160);
-  const cost = Number.isFinite(Number(body.cost)) && Number(body.cost) >= 0 ? Number(body.cost) : null;
+  // Number("") is 0, so a blank field has to be caught before converting.
+  const rawCost = String(body.cost ?? "").trim();
+  const cost = rawCost === "" ? null : Number(rawCost);
   if (!eventType || !eventDate || !description) return json(response, 400, { error: "Event type, date, and description are required." });
+  if (!isCalendarDate(eventDate)) return json(response, 400, { error: "Enter a real event date." });
+  if (cost !== null && !(Number.isFinite(cost) && cost >= 0)) return json(response, 400, { error: "Cost must be a number of 0 or more, or left blank." });
   const event = await updateDatabase((database) => {
     const product = productForOwner(database, url.params.id, user.id);
     if (!product) {
@@ -486,28 +544,39 @@ route("POST", "/api/products/:id/repairability", requireUser(async (request, res
 route("POST", "/api/products/:id/documents", requireUser(async (request, response, url, user) => {
   const body = await parseJson(request, Math.ceil(maxUploadBytes * 1.5));
   const documentType = safeText(body.documentType, 50);
-  const filename = safeText(body.name, 180).replace(/[^a-zA-Z0-9._ -]/g, "_");
+  const filename = safeFilename(body.name);
   const mimeType = safeText(body.mimeType, 100);
   const dataUrl = typeof body.dataUrl === "string" ? body.dataUrl : "";
-  const base64 = dataUrl.match(/^data:([^;,]+);base64,(.+)$/);
+  const base64 = dataUrl.match(/^data:([^;,]+);base64,(.*)$/);
   if (!documentType || !filename || !base64 || !allowedMimeTypes.has(mimeType) || base64[1] !== mimeType) {
     return json(response, 400, { error: "Choose a permitted PDF, image, or plain-text document and classify it." });
   }
   const content = Buffer.from(base64[2], "base64");
-  if (!content.length || content.length > maxUploadBytes) return json(response, 413, { error: "Documents must be 2 MB or smaller." });
-  const document = await updateDatabase((database) => {
-    const product = productForOwner(database, url.params.id, user.id);
-    if (!product) {
-      const error = new Error("Product not found.");
-      error.status = 404;
-      throw error;
-    }
-    const entry = { id: id("doc"), productId: product.id, userId: user.id, documentType, name: filename, mimeType, size: content.length, storedName: crypto.randomBytes(20).toString("hex"), createdAt: now() };
-    database.documents.push(entry);
-    product.updatedAt = now();
-    return entry;
-  });
-  await fs.writeFile(path.join(uploadDir, document.storedName), content, { flag: "wx" });
+  if (!content.length) return json(response, 400, { error: "That file is empty." });
+  if (content.length > maxUploadBytes) return json(response, 413, { error: "Documents must be 2 MB or smaller." });
+  // Store the file before its record, so a failed write can't leave a document that doesn't exist.
+  const storedName = crypto.randomBytes(20).toString("hex");
+  const file = path.join(uploadDir, storedName);
+  await ensureStore();
+  let document;
+  try {
+    await fs.writeFile(file, content, { flag: "wx" });
+    document = await updateDatabase((database) => {
+      const product = productForOwner(database, url.params.id, user.id);
+      if (!product) {
+        const error = new Error("Product not found.");
+        error.status = 404;
+        throw error;
+      }
+      const entry = { id: id("doc"), productId: product.id, userId: user.id, documentType, name: filename, mimeType, size: content.length, storedName, createdAt: now() };
+      database.documents.push(entry);
+      product.updatedAt = now();
+      return entry;
+    });
+  } catch (error) {
+    await fs.rm(file, { force: true }).catch(() => {});
+    throw error;
+  }
   json(response, 201, { document });
 }));
 
@@ -515,20 +584,28 @@ route("GET", "/api/documents/:id/download", requireUser(async (_request, respons
   const database = await readDatabase();
   const document = database.documents.find((entry) => entry.id === url.params.id && entry.userId === user.id);
   if (!document) return json(response, 404, { error: "Document not found." });
-  const file = path.join(uploadDir, document.storedName);
+  // Open before sending headers: a stream error nobody handles takes the whole server down.
+  let handle;
+  let stats;
   try {
-    await fs.access(file);
-    response.writeHead(200, {
-      "Content-Type": document.mimeType,
-      "Content-Length": document.size,
-      "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(document.name)}`,
-      "X-Content-Type-Options": "nosniff",
-      "Cache-Control": "private, no-store"
-    });
-    createReadStream(file).pipe(response);
+    handle = await fs.open(path.join(uploadDir, document.storedName), "r");
+    stats = await handle.stat();
+    if (!stats.isFile()) throw new Error("Not a file");
   } catch {
-    json(response, 404, { error: "The stored document could not be found." });
+    await handle?.close();
+    return json(response, 404, { error: "The stored document could not be opened." });
   }
+  const encodedName = encodeURIComponent(document.name).replace(/['()*]/g, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
+  response.writeHead(200, {
+    "Content-Type": document.mimeType,
+    "Content-Length": stats.size,
+    "Content-Disposition": `attachment; filename*=UTF-8''${encodedName}`,
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "private, no-store"
+  });
+  await pipeline(handle.createReadStream(), response).catch((error) => {
+    if (error.code !== "ERR_STREAM_PREMATURE_CLOSE") console.error(error);
+  });
 }));
 
 route("DELETE", "/api/documents/:id", requireUser(async (_request, response, url, user) => {
@@ -581,7 +658,7 @@ route("GET", "/api/products/:id/shares", requireUser(async (_request, response, 
   const database = await readDatabase();
   const product = productForOwner(database, url.params.id, user.id);
   if (!product) return json(response, 404, { error: "Product not found." });
-  const shares = database.shares.filter((share) => share.productId === product.id);
+  const shares = database.shares.filter((share) => share.productId === product.id).reverse(); // newest first
   json(response, 200, { shares });
 }));
 
@@ -610,8 +687,11 @@ route("GET", "/api/public/:token", async (_request, response, url) => {
   const result = { sharedAt: share.createdAt, expiresAt: share.expiresAt, fields: share.fields, product: {} };
   if (share.fields.includes("identity")) result.product.identity = { productName: product.productName, brand: product.brand, model: product.model, category: product.category, sources: { productName: product.fieldSources.productName, brand: product.fieldSources.brand, model: product.fieldSources.model, category: product.fieldSources.category } };
   if (share.fields.includes("warranty")) result.product.warranty = { warrantyExpiry: product.warrantyExpiry, warrantyStatus: warrantyStatus(product.warrantyExpiry), source: product.fieldSources.warrantyExpiry };
-  if (share.fields.includes("repairability")) result.product.repairability = product.repairability;
-  if (share.fields.includes("timeline")) result.product.events = database.events.filter((event) => event.productId === product.id).sort((a, b) => new Date(b.eventDate) - new Date(a.eventDate)).map(({ eventType, eventDate, description, provider }) => ({ eventType, eventDate, description, provider }));
+  if (share.fields.includes("repairability")) {
+    // Notes without a source stay private.
+    result.product.repairability = product.repairability?.status === "available" ? product.repairability : { status: "unavailable" };
+  }
+  if (share.fields.includes("timeline")) result.product.events = database.events.filter((event) => event.productId === product.id).sort(newestFirst).map(({ eventType, eventDate, description, provider }) => ({ eventType, eventDate, description, provider }));
   json(response, 200, result);
 });
 
@@ -625,14 +705,20 @@ function matchRoute(method, pathname) {
       return "([^/]+)";
     });
     const match = pathname.match(new RegExp(`^${expression}$`));
-    if (match) return { handler, params: Object.fromEntries(names.map((name, index) => [name, decodeURIComponent(match[index + 1])])) };
+    if (!match) continue;
+    try {
+      return { handler, params: Object.fromEntries(names.map((name, index) => [name, decodeURIComponent(match[index + 1])])) };
+    } catch {
+      return null;
+    }
   }
   return null;
 }
 
 const server = createServer(async (request, response) => {
   try {
-    const url = new URL(request.url, `http://${request.headers.host || "localhost"}`);
+    // Plain concatenation: a path starting with "//" must not be read as a host name.
+    const url = new URL(`http://localhost${request.url}`);
     const found = matchRoute(request.method, url.pathname);
     if (found) {
       const user = await currentUser(request);
@@ -648,6 +734,10 @@ const server = createServer(async (request, response) => {
 
 const port = Number(process.env.PORT || 4173);
 await ensureStore();
+server.on("error", (error) => {
+  console.error(error.code === "EADDRINUSE" ? `Port ${port} is already in use. ReLife may already be running: close it, or set a different PORT.` : error);
+  process.exit(1);
+});
 server.listen(port, "127.0.0.1", () => {
   console.log(`ReLife is running at http://127.0.0.1:${port}`);
 });
