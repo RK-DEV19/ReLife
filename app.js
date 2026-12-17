@@ -9,7 +9,6 @@ const state = {
   productTab: "overview",
   shares: [],
   providers: null,
-  toast: null,
   busy: false
 };
 
@@ -26,8 +25,16 @@ function escapeHtml(value = "") {
 
 function formatDate(value, options = { day: "numeric", month: "short", year: "numeric" }) {
   if (!value) return "Not recorded";
-  const date = new Date(`${String(value).slice(0, 10)}T12:00:00`);
+  const text = String(value);
+  // Date-only values get a midday time so no zone can shift the day; timestamps show in local time.
+  const date = new Date(/^\d{4}-\d{2}-\d{2}$/.test(text) ? `${text}T12:00:00` : text);
   return Number.isNaN(date.getTime()) ? "Not recorded" : new Intl.DateTimeFormat(undefined, options).format(date);
+}
+
+// Today in the user's own time zone (toISOString() would give the UTC date).
+function localDate(date = new Date()) {
+  const pad = (number) => String(number).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
 function formatDateTime(value) {
@@ -49,25 +56,38 @@ function productIcon(category) {
   return icons.other;
 }
 
+function resetSession() {
+  Object.assign(state, { user: null, authMode: "login", view: "dashboard", dashboard: null, product: null, productTab: "overview", shares: [], providers: null });
+}
+
 async function api(path, options = {}) {
   const response = await fetch(path, {
     credentials: "same-origin",
-    headers: { ...(options.body ? { "Content-Type": "application/json" } : {}), ...(options.headers || {}) },
-    ...options
+    ...options,
+    headers: { ...(options.body ? { "Content-Type": "application/json" } : {}), ...options.headers }
   });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || "The request could not be completed.");
+  if (!response.ok) {
+    // A 401 while signed in means the session is gone (12-hour limit or a server restart).
+    if (response.status === 401 && state.user) {
+      resetSession();
+      render();
+      setToast("Your session ended. Please sign in again.", "error");
+    }
+    throw new Error(data.error || "The request could not be completed.");
+  }
   return data;
 }
 
+// The toast lives outside #app, so showing or hiding it never re-renders the page.
 function setToast(message, type = "success") {
-  state.toast = { message, type };
-  render();
+  const region = document.querySelector("#toast-region");
+  const toast = document.createElement("div");
+  toast.className = `toast ${type === "error" ? "error" : ""}`;
+  toast.textContent = message;
+  region.replaceChildren(toast);
   window.clearTimeout(setToast.timer);
-  setToast.timer = window.setTimeout(() => {
-    state.toast = null;
-    render();
-  }, 4200);
+  setToast.timer = window.setTimeout(() => region.replaceChildren(), 4200);
 }
 
 function errorMessage(error) {
@@ -253,7 +273,7 @@ function passportTabContent(product) {
 function overviewTab(product) {
   const fields = [
     ["Product name", product.productName, product.fieldSources.productName], ["Brand", product.brand, product.fieldSources.brand],
-    ["Category", product.category, product.fieldSources.category], ["Model", product.model, product.fieldSources.model],
+    ["Category", product.category, product.fieldSources.category], ["Model", product.model || "Not recorded", product.fieldSources.model],
     ["Serial or asset ID", product.serialNumber || "Not recorded", product.fieldSources.serialNumber],
     ["Purchase date", formatDate(product.purchaseDate), product.fieldSources.purchaseDate],
     ["Warranty expiry", formatDate(product.warrantyExpiry), product.fieldSources.warrantyExpiry]
@@ -274,13 +294,18 @@ function documentsTab(product) {
 function lifecycleTab(product) {
   const timeline = product.events.length ? product.events.map((event) => `<article class="timeline-item"><div class="timeline-marker" aria-hidden="true"></div><div class="timeline-content"><h3>${escapeHtml(event.eventType)}</h3><p>${escapeHtml(event.description)}</p><div class="timeline-meta"><span>${formatDate(event.eventDate)}</span>${event.provider ? `<span>${escapeHtml(event.provider)}</span>` : ""}${typeof event.cost === "number" ? `<span>${formatMoney(event.cost)}</span>` : ""}</div></div></article>`).join("") : emptyState("No lifecycle events yet", "Start the record when you maintain, repair, replace a part, or refurbish this product.");
   return `<div class="passport-grid"><article class="panel"><div class="panel-heading"><h2>Product lifecycle</h2></div><div class="panel-body"><div class="timeline">${timeline}</div></div></article>
-    <aside class="form-surface"><h2>Add an event</h2><p>Keep a chronological, owner-controlled service record.</p><form data-form="new-event" novalidate><div class="form-grid one"><div class="field"><label for="eventType">Event type</label><select id="eventType" name="eventType" required><option value="">Choose type</option><option>Maintenance</option><option>Repair</option><option>Part replacement</option><option>Refurbishment</option><option>Inspection</option><option>Other</option></select></div><div class="field"><label for="eventDate">Date</label><input id="eventDate" name="eventDate" type="date" required value="${new Date().toISOString().slice(0, 10)}"></div><div class="field"><label for="provider">Service provider (optional)</label><input id="provider" name="provider" maxlength="160" placeholder="Business or person who performed it"></div><div class="field"><label for="cost">Cost in INR (optional)</label><input id="cost" name="cost" type="number" min="0" step="1" placeholder="0"></div><div class="field"><label for="eventDescription">What happened</label><textarea id="eventDescription" name="description" required maxlength="1400" placeholder="Describe the maintenance or repair work completed."></textarea></div></div><p class="error" data-form-error role="alert"></p><button class="button button-primary button-block" type="submit">Add lifecycle event</button></form></aside></div>`;
+    <aside class="form-surface"><h2>Add an event</h2><p>Keep a chronological, owner-controlled service record.</p><form data-form="new-event" novalidate><div class="form-grid one"><div class="field"><label for="eventType">Event type</label><select id="eventType" name="eventType" required><option value="">Choose type</option><option>Maintenance</option><option>Repair</option><option>Part replacement</option><option>Refurbishment</option><option>Inspection</option><option>Other</option></select></div><div class="field"><label for="eventDate">Date</label><input id="eventDate" name="eventDate" type="date" required value="${localDate()}"></div><div class="field"><label for="provider">Service provider (optional)</label><input id="provider" name="provider" maxlength="160" placeholder="Business or person who performed it"></div><div class="field"><label for="cost">Cost in INR (optional)</label><input id="cost" name="cost" type="number" min="0" step="1" placeholder="0"></div><div class="field"><label for="eventDescription">What happened</label><textarea id="eventDescription" name="description" required maxlength="1400" placeholder="Describe the maintenance or repair work completed."></textarea></div></div><p class="error" data-form-error role="alert"></p><button class="button button-primary button-block" type="submit">Add lifecycle event</button></form></aside></div>`;
+}
+
+function repairDetails(repair) {
+  const section = (title, value) => value ? `<h3>${title}</h3><p>${escapeHtml(value)}</p>` : "";
+  return `<div class="repair-content">${section("Replaceable parts", repair.replaceableParts)}${section("Tools recorded", repair.toolsRequired)}${section("Guidance", repair.guidance)}${section("Source", [repair.sourceReference, repair.sourceUrl].filter(Boolean).join("\n"))}</div>`;
 }
 
 function repairabilityTab(product) {
   const repair = product.repairability || { status: "unavailable" };
   const available = repair.status === "available";
-  return `<div class="passport-grid"><article class="panel"><div class="panel-heading"><h2>Repairability record</h2>${available ? sourcePill({ label: "Sourced record" }) : statusPill("Not available")}</div><div class="panel-body"><div class="repair-status ${available ? "" : "unavailable"}"><span class="repair-status-icon" aria-hidden="true">${available ? "✓" : "?"}</span><div><h3>${available ? "Information recorded with a source" : "No repairability information recorded"}</h3><p>${available ? "Review the cited material before starting any repair." : "ReLife deliberately leaves this blank until the owner has a reliable, product-specific source."}</p></div></div>${available ? `<div class="repair-content">${repair.replaceableParts ? `<h3>Replaceable parts</h3><p>${escapeHtml(repair.replaceableParts)}</p>` : ""}${repair.toolsRequired ? `<h3>Tools recorded</h3><p>${escapeHtml(repair.toolsRequired)}</p>` : ""}${repair.guidance ? `<h3>Guidance</h3><p>${escapeHtml(repair.guidance)}</p>` : ""}<h3>Source</h3><p>${escapeHtml(repair.sourceReference)}${repair.sourceUrl ? `\n${escapeHtml(repair.sourceUrl)}` : ""}</p></div>` : ""}<div class="guardrail">This prototype does not provide safety-critical repair advice or invent scores. Verify model-specific material before opening a device.</div></div></article>
+  return `<div class="passport-grid"><article class="panel"><div class="panel-heading"><h2>Repairability record</h2>${available ? sourcePill({ label: "Sourced record" }) : statusPill("Not available")}</div><div class="panel-body"><div class="repair-status ${available ? "" : "unavailable"}"><span class="repair-status-icon" aria-hidden="true">${available ? "✓" : "?"}</span><div><h3>${available ? "Information recorded with a source" : "No repairability information recorded"}</h3><p>${available ? "Review the cited material before starting any repair." : "ReLife deliberately leaves this blank until the owner has a reliable, product-specific source."}</p></div></div>${available ? repairDetails(repair) : ""}<div class="guardrail">This prototype does not provide safety-critical repair advice or invent scores. Verify model-specific material before opening a device.</div></div></article>
   <aside class="form-surface"><h2>${available ? "Update repairability" : "Add sourced information"}</h2><p>Only mark information available when you can retain a reliable reference.</p><form data-form="repairability" novalidate><div class="form-grid one"><div class="field"><label for="repairStatus">Availability</label><select id="repairStatus" name="status"><option value="unavailable" ${!available ? "selected" : ""}>Unavailable</option><option value="available" ${available ? "selected" : ""}>Available with a source</option></select></div><div class="field"><label for="replaceableParts">Replaceable parts</label><textarea id="replaceableParts" name="replaceableParts" maxlength="1200" placeholder="Only record what your source supports.">${escapeHtml(repair.replaceableParts || "")}</textarea></div><div class="field"><label for="toolsRequired">Tools required</label><textarea id="toolsRequired" name="toolsRequired" maxlength="800" placeholder="Optional, sourced details.">${escapeHtml(repair.toolsRequired || "")}</textarea></div><div class="field"><label for="repairGuidance">Repair notes</label><textarea id="repairGuidance" name="guidance" maxlength="1600" placeholder="Do not add unsafe or unsupported instructions.">${escapeHtml(repair.guidance || "")}</textarea></div><div class="field"><label for="sourceReference">Source reference</label><textarea id="sourceReference" name="sourceReference" maxlength="500" placeholder="Manual title, repair guide, or verified reference.">${escapeHtml(repair.sourceReference || "")}</textarea></div><div class="field"><label for="sourceUrl">Source URL (optional)</label><input id="sourceUrl" name="sourceUrl" type="url" maxlength="500" value="${escapeHtml(repair.sourceUrl || "")}" placeholder="https://"></div></div><p class="error" data-form-error role="alert"></p><button class="button button-primary button-block" type="submit">Save repairability record</button></form></aside></div>`;
 }
 
@@ -306,10 +331,13 @@ function publicView(data, failure = "") {
   if (failure) return `<div class="public-shell"><div class="public-top">${brand()}</div><main class="public-card" id="main"><p class="eyebrow">Shared passport unavailable</p><h1 class="passport-title">This link is no longer active.</h1><p class="public-notice">${escapeHtml(failure)}</p></main></div>`;
   const product = data.product || {};
   const identity = product.identity;
-  return `<div class="public-shell"><div class="public-top">${brand()}<span class="status status-neutral">Selected fields only</span></div><main class="public-card" id="main"><p class="eyebrow">Shared digital product passport</p><h1 class="passport-title">${escapeHtml(identity?.productName || "Product passport")}</h1><p class="passport-kicker">Only information chosen by the owner is visible on this page.</p><p class="public-notice">Private identifiers, documents, notes, purchase details, and repair costs are not part of this share.</p>${identity ? `<h2>Identity</h2><dl class="detail-list"><div class="detail-row"><dt>Brand</dt><dd>${escapeHtml(identity.brand)}</dd>${sourcePill(identity.sources.brand)}</div><div class="detail-row"><dt>Model</dt><dd>${escapeHtml(identity.model || "Not recorded")}</dd>${sourcePill(identity.sources.model)}</div><div class="detail-row"><dt>Category</dt><dd>${escapeHtml(identity.category)}</dd>${sourcePill(identity.sources.category)}</div></dl>` : ""}${product.warranty ? `<h2>Warranty</h2><dl class="detail-list"><div class="detail-row"><dt>Expiry</dt><dd>${formatDate(product.warranty.warrantyExpiry)}</dd>${sourcePill(product.warranty.source)}</div><div class="detail-row"><dt>Status</dt><dd>${statusPill(product.warranty.warrantyStatus)}</dd></div></dl>` : ""}${product.repairability ? `<h2>Repairability</h2>${product.repairability.status === "available" ? `<div class="repair-content"><p>${escapeHtml(product.repairability.guidance || "Sourced repairability information is available.")}</p><h3>Source</h3><p>${escapeHtml(product.repairability.sourceReference)}</p></div>` : `<p class="public-notice">No sourced repairability information is available in this passport.</p>`}` : ""}${product.events ? `<h2>Lifecycle history</h2><div class="timeline">${product.events.map((event) => `<article class="timeline-item"><div class="timeline-marker" aria-hidden="true"></div><div class="timeline-content"><h3>${escapeHtml(event.eventType)}</h3><p>${escapeHtml(event.description)}</p><div class="timeline-meta"><span>${formatDate(event.eventDate)}</span>${event.provider ? `<span>${escapeHtml(event.provider)}</span>` : ""}</div></div></article>`).join("") || `<p class="helper">No events were included in this share.</p>`}</div>` : ""}</main></div>`;
+  return `<div class="public-shell"><div class="public-top">${brand()}<span class="status status-neutral">Selected fields only</span></div><main class="public-card" id="main"><p class="eyebrow">Shared digital product passport</p><h1 class="passport-title">${escapeHtml(identity?.productName || "Product passport")}</h1><p class="passport-kicker">Only information chosen by the owner is visible on this page.</p><p class="public-notice">Private identifiers, documents, notes, purchase details, and repair costs are not part of this share.</p>${identity ? `<h2>Identity</h2><dl class="detail-list"><div class="detail-row"><dt>Brand</dt><dd>${escapeHtml(identity.brand)}</dd>${sourcePill(identity.sources.brand)}</div><div class="detail-row"><dt>Model</dt><dd>${escapeHtml(identity.model || "Not recorded")}</dd>${sourcePill(identity.sources.model)}</div><div class="detail-row"><dt>Category</dt><dd>${escapeHtml(identity.category)}</dd>${sourcePill(identity.sources.category)}</div></dl>` : ""}${product.warranty ? `<h2>Warranty</h2><dl class="detail-list"><div class="detail-row"><dt>Expiry</dt><dd>${formatDate(product.warranty.warrantyExpiry)}</dd>${sourcePill(product.warranty.source)}</div><div class="detail-row"><dt>Status</dt><dd>${statusPill(product.warranty.warrantyStatus)}</dd></div></dl>` : ""}${product.repairability ? `<h2>Repairability</h2>${product.repairability.status === "available" ? repairDetails(product.repairability) : `<p class="public-notice">No sourced repairability information is available in this passport.</p>`}` : ""}${product.events ? `<h2>Lifecycle history</h2><div class="timeline">${product.events.map((event) => `<article class="timeline-item"><div class="timeline-marker" aria-hidden="true"></div><div class="timeline-content"><h3>${escapeHtml(event.eventType)}</h3><p>${escapeHtml(event.description)}</p><div class="timeline-meta"><span>${formatDate(event.eventDate)}</span>${event.provider ? `<span>${escapeHtml(event.provider)}</span>` : ""}</div></div></article>`).join("") || `<p class="helper">No events were included in this share.</p>`}</div>` : ""}</main></div>`;
 }
 
 function render() {
+  // Re-rendering replaces every button, so remember which one had keyboard focus.
+  const focused = app.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey = ["data-product-tab", "data-nav", "data-auth-mode"].find((name) => focused?.hasAttribute(name));
   let html = "";
   if (!state.user) html = authView();
   else if (state.view === "dashboard") html = dashboardView();
@@ -319,7 +347,13 @@ function render() {
   else if (state.view === "providers") html = providersView();
   else if (state.view === "privacy") html = privacyView();
   else if (state.view.startsWith("product")) html = passportView();
-  app.innerHTML = `${html}${state.toast ? `<div class="toast ${state.toast.type === "error" ? "error" : ""}" role="status">${escapeHtml(state.toast.message)}</div>` : ""}`;
+  app.innerHTML = html;
+  // The tab and menu bars swipe sideways on phones; keep the current item in view after a re-render.
+  for (const item of app.querySelectorAll(".tab.is-active, .nav-link.is-active")) {
+    const bar = item.parentElement;
+    bar.scrollLeft = item.offsetLeft - bar.offsetLeft - (bar.clientWidth - item.offsetWidth) / 2;
+  }
+  if (focusKey) app.querySelector(`[${focusKey}="${CSS.escape(focused.getAttribute(focusKey))}"]`)?.focus({ preventScroll: true });
 }
 
 async function loadDashboard() {
@@ -376,6 +410,9 @@ async function handleForm(form) {
   setFormBusy(form, true);
   try {
     const values = formDataToObject(form);
+    // A half-typed date or number reports an empty value and would be dropped without a word.
+    const incomplete = [...form.elements].find((element) => element.validity?.badInput);
+    if (incomplete) throw new Error(`Complete or clear “${incomplete.labels[0].textContent.replace("*", "").trim()}” before saving.`);
     if (kind === "login" || kind === "register") {
       const result = await api(`/api/auth/${kind}`, { method: "POST", body: JSON.stringify(values) });
       state.user = result.user;
@@ -406,6 +443,7 @@ async function handleForm(form) {
     if (kind === "upload-document") {
       const file = form.documentFile.files[0];
       if (!file) throw new Error("Choose a document before saving.");
+      if (!file.size) throw new Error("That file is empty.");
       const permitted = ["application/pdf", "image/png", "image/jpeg", "image/webp", "text/plain"];
       if (!permitted.includes(file.type)) throw new Error("Choose a PDF, JPG, PNG, WEBP, or TXT file.");
       if (file.size > 2 * 1024 * 1024) throw new Error("Documents must be 2 MB or smaller.");
@@ -419,12 +457,14 @@ async function handleForm(form) {
       await api(`/api/products/${state.product.id}/repairability`, { method: "POST", body: JSON.stringify(values) });
       state.product = (await api(`/api/products/${state.product.id}`)).product;
       render();
-      setToast("Repairability record saved with its source requirement.");
+      setToast(values.status === "available" ? "Repairability record saved with its source." : "Saved. These details stay hidden until you mark them “Available with a source”.");
       return;
     }
     if (kind === "new-share") {
       const fields = [...form.querySelectorAll('input[name="fields"]:checked')].map((input) => input.value);
-      await api(`/api/products/${state.product.id}/shares`, { method: "POST", body: JSON.stringify({ fields, expiresAt: values.expiresAt }) });
+      // datetime-local has no time zone, so convert here rather than let the server guess it.
+      const expiresAt = values.expiresAt ? new Date(values.expiresAt).toISOString() : "";
+      await api(`/api/products/${state.product.id}/shares`, { method: "POST", body: JSON.stringify({ fields, expiresAt }) });
       await loadShares();
       render();
       setToast("Controlled share link created. It exposes only the sections you selected.");
@@ -433,9 +473,7 @@ async function handleForm(form) {
     if (kind === "delete-account") {
       if (!window.confirm("Delete your local account and every product, document, event, and share link? This cannot be undone.")) return;
       await api("/api/me", { method: "DELETE", body: JSON.stringify(values) });
-      state.user = null;
-      state.dashboard = null;
-      state.view = "dashboard";
+      resetSession();
       render();
       setToast("Your local account and prototype data were deleted.");
     }
@@ -450,8 +488,10 @@ app.addEventListener("click", async (event) => {
   const button = event.target.closest("button, a[data-brand]");
   if (!button) return;
   if (button.matches("a[data-brand]")) {
+    // Signed out, or on a shared page, there is no in-app home, so let the link work normally.
+    if (!state.user) return;
     event.preventDefault();
-    if (state.user) await navigate("dashboard");
+    await navigate("dashboard").catch((error) => setToast(errorMessage(error), "error"));
     return;
   }
   const authMode = button.dataset.authMode;
@@ -466,7 +506,7 @@ app.addEventListener("click", async (event) => {
     if (tab) { state.productTab = tab; if (tab === "sharing") await loadShares(); render(); return; }
     if (action === "logout") {
       await api("/api/auth/logout", { method: "POST" });
-      state.user = null; state.dashboard = null; state.product = null; state.view = "dashboard"; render(); setToast("You have been signed out."); return;
+      resetSession(); render(); setToast("You have been signed out."); return;
     }
     if (action === "delete-product") {
       if (!window.confirm(`Delete ${state.product.productName}, including its documents, lifecycle events, and share links? This cannot be undone.`)) return;
@@ -521,7 +561,7 @@ async function boot() {
     if (state.user) await loadDashboard();
   } catch (error) {
     state.user = null;
-    state.toast = { message: errorMessage(error), type: "error" };
+    setToast(errorMessage(error), "error");
   }
   render();
 }
